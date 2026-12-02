@@ -1,0 +1,169 @@
+name: vps-stack
+
+# Shared defaults: restart policy and log rotation so container logs can never
+# fill the disk.
+x-defaults: &defaults
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+services:
+  # ---------------------------------------------------------------- edge ---
+  nginx:
+    <<: *defaults
+    image: nginx:1.27-alpine
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN in .env}
+    volumes:
+      - ./nginx/templates:/etc/nginx/templates:ro
+      - certbot-etc:/etc/letsencrypt:ro
+      - certbot-www:/var/www/certbot:ro
+    # Reload every 6 hours so renewed certificates are picked up.
+    command: >-
+      /bin/sh -c 'while :; do sleep 6h & wait $${!}; nginx -s reload; done &
+      exec /docker-entrypoint.sh nginx -g "daemon off;"'
+    depends_on:
+      app:
+        condition: service_healthy
+    networks: [edge]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "--no-check-certificate", "https://127.0.0.1/nginx-health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  certbot:
+    <<: *defaults
+    image: certbot/certbot:v2.11.0
+    volumes:
+      - certbot-etc:/etc/letsencrypt
+      - certbot-www:/var/www/certbot
+    # Try to renew twice a day; certbot only renews certificates close to expiry.
+    entrypoint: >-
+      /bin/sh -c 'trap exit TERM; while :; do certbot renew --webroot -w /var/www/certbot --quiet;
+      sleep 12h & wait $${!}; done'
+    networks: [edge]
+
+  # ---------------------------------------------------------- application ---
+  app:
+    <<: *defaults
+    image: ${APP_IMAGE:-ghcr.io/kwaark/vps-production-stack/app}:${APP_TAG:-latest}
+    build:
+      context: ./app
+      args:
+        APP_VERSION: ${APP_TAG:-dev}
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    networks: [edge, monitoring]
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 256M
+
+  # ----------------------------------------------------------- monitoring ---
+  prometheus:
+    <<: *defaults
+    image: prom/prometheus:v2.55.1
+    environment:
+      DOMAIN: ${DOMAIN}
+    # Render the config template (Prometheus does not expand env vars itself).
+    entrypoint: >-
+      /bin/sh -c 'sed "s/__DOMAIN__/$${DOMAIN}/g" /etc/prometheus/prometheus.yml.tmpl > /prometheus/prometheus.yml &&
+      exec /bin/prometheus --config.file=/prometheus/prometheus.yml --storage.tsdb.path=/prometheus
+      --storage.tsdb.retention.time=${PROMETHEUS_RETENTION:-15d} --web.enable-lifecycle'
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml.tmpl:/etc/prometheus/prometheus.yml.tmpl:ro
+      - ./monitoring/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus-data:/prometheus
+    networks: [monitoring]
+
+  node-exporter:
+    <<: *defaults
+    image: prom/node-exporter:v1.8.2
+    command:
+      - --path.rootfs=/host
+    pid: host
+    volumes:
+      - /:/host:ro,rslave
+    networks: [monitoring]
+
+  cadvisor:
+    <<: *defaults
+    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    privileged: true
+    devices:
+      - /dev/kmsg
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+    networks: [monitoring]
+
+  blackbox-exporter:
+    <<: *defaults
+    image: prom/blackbox-exporter:v0.25.0
+    command: ["--config.file=/etc/blackbox/blackbox.yml"]
+    volumes:
+      - ./monitoring/blackbox/blackbox.yml:/etc/blackbox/blackbox.yml:ro
+    # Needs outbound access to probe the public HTTPS URL.
+    networks: [monitoring, edge]
+
+  loki:
+    <<: *defaults
+    image: grafana/loki:3.2.1
+    command: ["-config.file=/etc/loki/loki.yml"]
+    volumes:
+      - ./monitoring/loki/loki.yml:/etc/loki/loki.yml:ro
+      - loki-data:/loki
+    networks: [monitoring]
+
+  alloy:
+    <<: *defaults
+    image: grafana/alloy:v1.4.3
+    command: ["run", "--storage.path=/var/lib/alloy/data", "/etc/alloy/config.alloy"]
+    volumes:
+      - ./monitoring/alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - alloy-data:/var/lib/alloy/data
+    networks: [monitoring]
+
+  grafana:
+    <<: *defaults
+    image: grafana/grafana:11.3.0
+    environment:
+      GF_SERVER_ROOT_URL: https://${DOMAIN}/grafana/
+      GF_SERVER_SERVE_FROM_SUB_PATH: "true"
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD in .env}
+      GF_SECURITY_COOKIE_SECURE: "true"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/vps-stack.json
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/etc/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    networks: [edge, monitoring]
+
+networks:
+  # Public-facing traffic: NGINX, the app and Grafana.
+  edge:
+  # Internal only: metrics and logs never leave this network.
+  monitoring:
+    internal: true
+
+volumes:
+  certbot-etc:
+  certbot-www:
+  prometheus-data:
+  loki-data:
+  alloy-data:
+  grafana-data:

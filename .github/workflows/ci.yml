@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  app:
+    name: App tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: app/requirements-dev.txt
+      - run: pip install -r requirements-dev.txt
+      - run: python -m pytest -q
+
+  dockerfile:
+    name: Dockerfile lint + build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: app/Dockerfile
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: app
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  config:
+    name: Config validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Shell scripts (shellcheck)
+        run: shellcheck scripts/*.sh
+
+      - name: Docker Compose file
+        run: cp .env.example .env && docker compose config --quiet
+
+      - name: NGINX config (nginx -t)
+        run: |
+          mkdir -p /tmp/nginx/conf.d /tmp/le/live/example.com
+          DOMAIN=example.com envsubst '${DOMAIN}' \
+            < nginx/templates/default.conf.template > /tmp/nginx/conf.d/default.conf
+          openssl req -x509 -nodes -newkey rsa:2048 -days 1 -subj '/CN=example.com' \
+            -keyout /tmp/le/live/example.com/privkey.pem \
+            -out /tmp/le/live/example.com/fullchain.pem
+          docker run --rm \
+            --add-host app:127.0.0.1 --add-host grafana:127.0.0.1 \
+            -v /tmp/nginx/conf.d:/etc/nginx/conf.d:ro \
+            -v /tmp/le:/etc/letsencrypt:ro \
+            nginx:1.27-alpine nginx -t
+
+      - name: Prometheus config, alert rules and rule unit tests
+        run: |
+          sed 's/__DOMAIN__/example.com/' monitoring/prometheus/prometheus.yml.tmpl \
+            > monitoring/prometheus/prometheus.yml
+          docker run --rm --entrypoint /bin/sh \
+            -v "$PWD/monitoring/prometheus:/etc/prometheus:ro" -w /etc/prometheus \
+            prom/prometheus:v2.55.1 -c '
+              promtool check config prometheus.yml &&
+              promtool check rules alerts.yml &&
+              promtool test rules alerts.test.yml'
+
+      - name: Loki config
+        run: |
+          docker run --rm -v "$PWD/monitoring/loki:/etc/loki:ro" \
+            grafana/loki:3.2.1 -config.file=/etc/loki/loki.yml -verify-config
+
+      - name: Alloy config
+        run: |
+          docker run --rm -v "$PWD/monitoring/alloy:/etc/alloy:ro" \
+            grafana/alloy:v1.4.3 fmt /etc/alloy/config.alloy > /dev/null
+
+      - name: Grafana dashboard JSON
+        run: |
+          for f in monitoring/grafana/dashboards/*.json; do
+            jq -e '.uid and .title and (.panels | length > 0)' "$f" > /dev/null
+          done

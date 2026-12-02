@@ -1,0 +1,68 @@
+# Unit tests for alerts.yml. Run with: promtool test rules alerts.test.yml
+rule_files:
+  - alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  - name: a target that stops answering fires TargetDown after 2 minutes
+    interval: 1m
+    input_series:
+      - series: 'up{job="app", instance="app:8000"}'
+        values: "1 1 0 0 0 0"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: TargetDown
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: TargetDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: app
+              instance: app:8000
+            exp_annotations:
+              summary: "app target app:8000 is down"
+
+  - name: a certificate with 10 days left fires CertificateExpiringSoon
+    interval: 1m
+    input_series:
+      # Expiry fixed at 10 days after t=0 for the whole test.
+      - series: 'probe_ssl_earliest_cert_expiry{job="blackbox-https", instance="https://example.com/health"}'
+        values: "864000+0x90"
+    alert_rule_test:
+      - eval_time: 90m
+        alertname: CertificateExpiringSoon
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: blackbox-https
+              instance: https://example.com/health
+            exp_annotations:
+              summary: "TLS certificate for https://example.com/health expires in 9.938 days (auto-renewal may be failing)"
+
+  - name: a certificate with 60 days left does not fire
+    interval: 1m
+    input_series:
+      - series: 'probe_ssl_earliest_cert_expiry{job="blackbox-https", instance="https://example.com/health"}'
+        values: "5184000+0x90"
+    alert_rule_test:
+      - eval_time: 90m
+        alertname: CertificateExpiringSoon
+        exp_alerts: []
+
+  - name: 10% of requests failing fires AppHighErrorRate
+    interval: 1m
+    input_series:
+      - series: 'http_requests_total{method="GET", route="/", status="200"}'
+        values: "0+90x20"
+      - series: 'http_requests_total{method="GET", route="/", status="500"}'
+        values: "0+10x20"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: AppHighErrorRate
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "More than 5% of app requests are failing with 5xx"
