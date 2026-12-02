@@ -1,6 +1,6 @@
 # Production-ready VPS stack
 
-[![CI](https://github.com/kwaark/vps-production-stack/actions/workflows/ci.yml/badge.svg)](https://github.com/kwaark/vps-production-stack/actions/workflows/ci.yml)
+[![Build and deploy](https://github.com/kwaark/vps-production-stack/actions/workflows/deploy.yml/badge.svg)](https://github.com/kwaark/vps-production-stack/actions/workflows/deploy.yml)
 
 Everything a small web app needs to run in production on a single Linux server, with Docker Compose:
 
