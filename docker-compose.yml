@@ -40,7 +40,7 @@ services:
 
   certbot:
     <<: *defaults
-    image: certbot/certbot:v2.11.0
+    image: certbot/certbot:v5.10.0
     volumes:
       - certbot-etc:/etc/letsencrypt
       - certbot-www:/var/www/certbot
